@@ -2,13 +2,19 @@
 
 WordPress security hardening maintained by [HMDG](https://hmdg.co.uk) for its managed sites.
 
-- Version: `1.11.5` - see [CHANGELOG.md](CHANGELOG.md)
+- Version: `1.11.6` - see [CHANGELOG.md](CHANGELOG.md)
 - WordPress: 6.4 or later
 - PHP: 8.2 or later, with sodium and ZIP support for signed updates
 - Plugin directory and entry point: `hmdg-security-pro/hmdg-security-pro.php`
 - Licence: Proprietary; publication does not grant additional usage rights
 
 This is the public runtime source and signed-release repository. Fleet inventories, hosting credentials and internal operational records stay in HMDG's private operations repository. No hosting or private-source access key is needed by this repository or installed sites.
+
+## Configuration integrity
+
+From 1.11.6, automatic refreshes retain the existing SHA-256 reference for `wp-config.php` in the WordPress root or one directory above it. A completed scan, a core update or reactivation cannot approve a change to a tracked configuration. The scanner logs differences and flags readable changed files for review. It leaves the configuration in place. Detection emails remain disabled. An existing dashboard row may describe an earlier change, so use the journal for the latest comparison.
+
+The first baseline records the file available at that time. This does not authenticate a new or previously accepted file. Protect the baseline, compare changes against a trusted copy and hosting change record, and approve a new reference only after independent review. When updating older installations, preserve plugin activation state. An inactive copy does not run the updater or scheduled checks.
 
 ## User enumeration and compatibility
 
@@ -31,7 +37,7 @@ A version bump pushed to `main` runs PHP 8.2 syntax and behavioural checks, veri
 The workflow publishes a **prerelease** with its detached `.zip.sig` signature. Prereleases are excluded from `/releases/latest`, so publication alone does not update client sites. After a signed canary passes, an authorised operator promotes the release:
 
 ```sh
-gh release edit v1.11.5 --repo hmdgai/hmdg-security-pro-public --latest --prerelease=false
+gh release edit v1.11.6 --repo hmdgai/hmdg-security-pro-public --latest --prerelease=false
 ```
 
 Existing sites need a one-time signed bootstrap to install the updater. Later promoted versions use native WordPress background updates. Checks run in admin, cron and CLI contexts, with object-cache backoff; ordinary visitor requests do no updater work. No GitHub token is stored on sites. Cron availability, hosting policy, filesystem access and GitHub rate limits can delay or prevent updates.

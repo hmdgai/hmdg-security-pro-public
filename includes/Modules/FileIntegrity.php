@@ -31,7 +31,8 @@ use HMDG\Security\Services\SafeFileWriter;
  * a stored baseline.
  *
  * Checksums are generated on plugin activation and refreshed after every
- * successful scan. The scan runs weekly via WP-Cron, processes files in
+ * successful scan, except that existing wp-config.php hashes survive
+ * automatic refreshes. The scan runs weekly via WP-Cron, processes files in
  * batches of 200 to prevent timeouts, and schedules follow-up events for
  * remaining work. Additionally scans the uploads directory for PHP files,
  * which are almost always backdoors.
@@ -342,6 +343,11 @@ final class FileIntegrity
                 continue;
             }
 
+            // The empty prefix used by core updates also matches configuration.
+            if ($this->isConfigEntry($relativePath, $abspath)) {
+                continue;
+            }
+
             $absolutePath = $abspath . $relativePath;
 
             if (!is_file($absolutePath) || !is_readable($absolutePath)) {
@@ -495,15 +501,32 @@ final class FileIntegrity
             message: 'Generating baseline checksums',
         );
 
+        $abspath = $this->normaliseAbspath();
+        // Keep the existing reference even on deletion or when a file changes
+        // between its scan batch and the final rebuild. Check it early on the
+        // next scan, even if a later batch never gets to finish.
+        $previous = $this->loadChecksumFile();
+        if ($previous === null && file_exists($this->config->checksumFilePath)) {
+            $this->logService->warning(
+                module: self::MODULE,
+                message: 'Cannot read existing baseline. Review it before regeneration.',
+            );
+            return;
+        }
+        $checksums = [];
+        foreach ($this->configEntries($abspath) as $key) {
+            $digest = $previous['files'][$key] ?? null;
+            if (is_string($digest) && preg_match('/^[a-f0-9]{64}$/D', $digest) === 1) {
+                $checksums[$key] = $digest;
+            }
+        }
+        unset($previous);
+
         $allPaths = [
             ...$this->getCorePaths(),
             ...$this->getPluginPaths(),
             ...$this->getThemePaths(),
         ];
-
-        /** @var array<string, string> $checksums */
-        $checksums = [];
-        $abspath = $this->normaliseAbspath();
 
         foreach ($allPaths as $filePath) {
             if (!is_file($filePath) || !is_readable($filePath)) {
@@ -511,6 +534,9 @@ final class FileIntegrity
             }
 
             $relativePath = $this->toRelativePath(absolutePath: $filePath, basePath: $abspath);
+            if (isset($checksums[$relativePath])) {
+                continue;
+            }
             $hash = hash_file(algo: 'sha256', filename: $filePath);
 
             if ($hash === false) {
@@ -624,7 +650,10 @@ final class FileIntegrity
 
         for ($i = $offset; $i < $batchEnd; $i++) {
             $relativePath = $filePaths[$i];
-            $absolutePath = $abspath . $relativePath;
+            // Only the exact parent configuration is stored as an absolute path.
+            $absolutePath = $relativePath === dirname($abspath) . '/wp-config.php'
+                ? $relativePath
+                : $abspath . $relativePath;
 
             // Skip excluded paths
             if ($this->isExcludedPath(filePath: $absolutePath)) {
@@ -715,6 +744,7 @@ final class FileIntegrity
         } else {
             // Scan complete - reset offset and regenerate checksums
             $this->cacheService->delete(key: self::CACHE_KEY_OFFSET);
+            unset($storedData, $storedChecksums, $filePaths);
             $this->generateChecksums();
 
             $this->logService->info(
@@ -722,10 +752,21 @@ final class FileIntegrity
                 message: 'Integrity scan completed',
                 context: [
                     'total_checked' => $offset + $checkedCount,
-                    'total_mismatches' => $mismatchCount,
+                    'final_batch_mismatches' => $mismatchCount,
                 ],
             );
         }
+    }
+
+    /** @return list<string> Keys produced by getCorePaths() for WordPress configuration. */
+    private function configEntries(string $abspath): array
+    {
+        return ['wp-config.php', dirname($abspath) . '/wp-config.php'];
+    }
+
+    private function isConfigEntry(string $key, string $abspath): bool
+    {
+        return str_ends_with($key, 'wp-config.php') && in_array($key, $this->configEntries($abspath), true);
     }
 
     /**
@@ -1444,6 +1485,10 @@ final class FileIntegrity
             currentHash: hash_file('md5', $absolutePath) ?: '',
         );
 
+        // Update grace periods cannot authorise a configuration change.
+        if ($severity->value < Severity::NeedsReview->value && $this->isConfigEntry($relativePath, $this->normaliseAbspath())) {
+            $severity = Severity::NeedsReview;
+        }
         if ($severity === Severity::ExpectedUpdate) {
             $this->updateSingleChecksum(
                 relativePath: $relativePath,
@@ -1586,6 +1631,9 @@ final class FileIntegrity
             currentHash: '',
         );
 
+        if ($severity->value < Severity::NeedsReview->value && $this->isConfigEntry($relativePath, $this->normaliseAbspath())) {
+            $severity = Severity::NeedsReview;
+        }
         if ($severity === Severity::ExpectedUpdate) {
             $this->removeSingleChecksum(relativePath: $relativePath);
             $this->logService->info(

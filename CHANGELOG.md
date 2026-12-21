@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.11.6] - 2026-12-21
+
+### Fixed
+
+- Preserve existing SHA-256 references for `wp-config.php` across full integrity scans, activation and core updates. A change between scan batches remains detectable on a later comparison.
+- Check a configuration file stored one level above WordPress at its actual location, including older absolute baseline entries.
+- Keep configuration changes visible for review during trusted updates. The scanner leaves files in place and sends no detection email.
+
+### Operations
+
+- Sites running versions before 1.11.0 need an external upgrade to receive the signed updater. Keep the existing activation state. Review configuration changes independently before approving a new reference hash.
+
 ## [1.11.5] - 2026-11-13
 
 ### Fixed
