@@ -2,7 +2,7 @@
 
 WordPress security hardening maintained by [HMDG](https://hmdg.co.uk) for its managed sites.
 
-- Version: `1.11.6` - see [CHANGELOG.md](CHANGELOG.md)
+- Version: `1.11.7` - see [CHANGELOG.md](CHANGELOG.md)
 - WordPress: 6.4 or later
 - PHP: 8.2 or later, with sodium and ZIP support for signed updates
 - Plugin directory and entry point: `hmdg-security-pro/hmdg-security-pro.php`

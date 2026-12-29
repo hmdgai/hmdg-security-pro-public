@@ -91,6 +91,26 @@ jobs:
       - name: Build runtime-only ZIP
         if: steps.existing.outputs.skip == 'false'
         run: python3 scripts/build_release.py --source . --output dist/hmdg-security-pro.zip
+      - name: Prepare and validate release notes
+        if: steps.existing.outputs.skip == 'false'
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - "$RELEASE_VERSION" <<'PY'
+          import pathlib, re, sys
+          version = re.escape(sys.argv[1])
+          text = pathlib.Path('CHANGELOG.md').read_text(encoding='utf-8-sig')
+          headers = list(re.finditer(r'^##[ \t]+\[' + version + r'\]([^\n]*)$', text, re.M))
+          if len(headers) != 1 or not re.fullmatch(r'[ \t]+-[ \t]+[0-9]{4}-[0-9]{2}-[0-9]{2}[ \t]*', headers[0][1]):
+              raise SystemExit('Expected one dated changelog heading for this version.')
+          notes = re.split(r'^##(?:[ \t]+|$)', text[headers[0].end():], maxsplit=1, flags=re.M)[0].strip()
+          visible = re.sub(r'<!--.*?(?:-->|\Z)', '', notes, flags=re.S)
+          if not any(line.strip() and not line.lstrip().startswith('#') for line in visible.splitlines()):
+              raise SystemExit('Release notes for this version are empty.')
+          pathlib.Path('dist/release-notes.md').write_text(notes + '\n', encoding='utf-8')
+          PY
       - name: Sign and self-verify ZIP
         if: steps.existing.outputs.skip == 'false'
         env:
@@ -105,15 +125,6 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python3 - "$RELEASE_VERSION" <<'PY'
-          import pathlib, re, sys
-          version = re.escape(sys.argv[1])
-          text = pathlib.Path('CHANGELOG.md').read_text(encoding='utf-8')
-          match = re.search(r'^## \[' + version + r'\].*\n(.*?)(?=^## \[|\Z)', text, re.M | re.S)
-          if not match:
-              raise SystemExit('Release notes for this version are missing.')
-          pathlib.Path('dist/release-notes.md').write_text(match.group(1).strip() + '\n', encoding='utf-8')
-          PY
           gh release create "v$RELEASE_VERSION" dist/hmdg-security-pro.zip dist/hmdg-security-pro.zip.sig \
             --repo "$RELEASE_REPOSITORY" --target "$GITHUB_SHA" --title "v$RELEASE_VERSION" \
             --notes-file dist/release-notes.md --prerelease

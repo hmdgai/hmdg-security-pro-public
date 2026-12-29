@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.11.7] - 2026-12-28
+
+### Fixed
+
+- Prevent PHP type errors in Elementor Pro form validation when fields contain numbers, numeric IDs or multiple selections. Empty fields remain optional.
+- Check all selections against the field's URL and spam limits and check each email address separately. Malformed values and multi-valued hidden controls now return a validation error.
+
 ## [1.11.6] - 2026-12-21
 
 ### Fixed
