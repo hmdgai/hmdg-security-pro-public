@@ -152,6 +152,23 @@ final class ElementorSecurity
         add_action('wp_footer', [$this, 'injectHoneypotFooterScript'], 99, 0);
     }
 
+    /** Our two hidden controls are single-valued, even on multi-select forms. */
+    private function controlValue(mixed $record, string $id, mixed $ajaxHandler): string
+    {
+        $fields = $record->get('fields');
+        if (!is_array($fields) || !isset($fields[$id])) {
+            return '';
+        }
+
+        $values = $this->fieldValues($id, $fields[$id]);
+        if ($values === null) {
+            $ajaxHandler->add_error('hmdg_hp', 'Submission failed.');
+            return '';
+        }
+
+        return $values[0] ?? '';
+    }
+
     /**
      * Reject submissions where the honeypot hidden field contains a value.
      *
@@ -160,14 +177,7 @@ final class ElementorSecurity
      */
     public function validateHoneypot(mixed $record, mixed $ajax_handler): void
     {
-        /** @var array<string, array{value: string}> $fields */
-        $fields = $record->get('fields');
-
-        if (!isset($fields['hmdg_hp_field'])) {
-            return;
-        }
-
-        $honeypotValue = trim($fields['hmdg_hp_field']['value'] ?? '');
+        $honeypotValue = $this->controlValue($record, 'hmdg_hp_field', $ajax_handler);
 
         if ($honeypotValue === '') {
             return;
@@ -199,10 +209,7 @@ final class ElementorSecurity
      */
     public function validateTimestamp(mixed $record, mixed $ajax_handler): void
     {
-        /** @var array<string, array{value: string}> $fields */
-        $fields = $record->get('fields');
-
-        $timestamp = (int) ($fields['hmdg_ts']['value'] ?? 0);
+        $timestamp = (int) $this->controlValue($record, 'hmdg_ts', $ajax_handler);
 
         // Missing/zero timestamp: log as suspicious but do not hard-reject —
         // a legitimate user could be on a page cached before plugin activation.
@@ -246,16 +253,27 @@ final class ElementorSecurity
      */
     public function validatePatterns(mixed $record, mixed $ajax_handler): void
     {
-        /** @var array<string, array{value: string, type?: string}> $fields */
         $fields = $record->get('fields');
+        if (!is_array($fields)) {
+            $ajax_handler->add_error('hmdg_hp', 'Submission failed.');
+            return;
+        }
         $ip = $this->getClientIp();
 
         foreach ($fields as $fieldId => $field) {
-            $value = trim($field['value'] ?? '');
+            $fieldId = (string) $fieldId;
+            $values = $this->fieldValues($fieldId, $field);
+            if ($values === null) {
+                $ajax_handler->add_error('hmdg_hp', 'Submission failed.');
+                return;
+            }
 
-            if ($value === '') {
+            if ($values === []) {
                 continue;
             }
+
+            // Keep one URL budget and one phrase check across all selections in this field.
+            $value = implode(' ', $values);
 
             // ── URL count check (substr_count is faster than preg_match_all) ──
             $urlCount = substr_count($value, 'http://') + substr_count($value, 'https://');
@@ -312,9 +330,9 @@ final class ElementorSecurity
             $fieldType = $field['type'] ?? '';
 
             if ($fieldType === 'email' || str_contains($fieldId, 'email')) {
-                $emailDomain = $this->extractEmailDomain($value);
+                $emailDomain = $this->disposableEmailDomain($values);
 
-                if ($emailDomain !== '' && in_array($emailDomain, $this->config->disposableEmailDomains, true)) {
+                if ($emailDomain !== '') {
                     $ajax_handler->add_error('hmdg_hp', 'Submission failed.');
 
                     $this->logService->warning(self::MODULE, 'Disposable email domain detected in Elementor form.', [
@@ -602,21 +620,48 @@ final class ElementorSecurity
     }
 
     /**
-     * Extract the domain portion from an email address.
+     * Normalize scalar fields and flat selections without changing the record.
+     * Null signals an unsupported shape. An empty list is a valid empty field.
      *
-     * @param string $email The email address to parse.
-     *
-     * @return string Lowercase domain, or empty string if unparseable.
+     * @return list<string>|null
      */
-    private function extractEmailDomain(string $email): string
+    private function fieldValues(string $id, mixed $field): ?array
     {
-        $parts = explode('@', $email, 2);
-
-        if (count($parts) !== 2) {
-            return '';
+        if (!is_array($field)) {
+            return null;
+        }
+        $raw = $field['value'] ?? null;
+        if (is_array($raw) && ($id === 'hmdg_hp_field' || $id === 'hmdg_ts')) {
+            return null;
         }
 
-        return strtolower(trim($parts[1]));
+        $values = [];
+        foreach (is_array($raw) ? $raw : [$raw] as $item) {
+            if ($item === null) {
+                continue;
+            }
+            if (!is_scalar($item)) {
+                return null;
+            }
+            $text = trim((string) $item);
+            if ($text !== '') {
+                $values[] = $text;
+            }
+        }
+        return $values;
+    }
+
+    /** @param list<string> $values Check each address separately. */
+    private function disposableEmailDomain(array $values): string
+    {
+        foreach ($values as $email) {
+            $parts = explode('@', $email, 2);
+            $domain = strtolower(trim($parts[1] ?? ''));
+            if ($domain !== '' && in_array($domain, $this->config->disposableEmailDomains, true)) {
+                return $domain;
+            }
+        }
+        return '';
     }
 
     /**

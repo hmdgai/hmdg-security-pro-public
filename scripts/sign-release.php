@@ -14,10 +14,10 @@ final class ReleaseSigner
     /**
      * @param string $archivePath Verified runtime ZIP path.
      * @param string $updaterPath Source file containing the trusted public key.
-     * @return void
+     * @return string SHA-256 of the exact detached signature file.
      * @security The seed must match the updater's pinned key before any signature is written.
      */
-    public static function sign(string $archivePath, string $updaterPath): void
+    public static function sign(string $archivePath, string $updaterPath): string
     {
         if (!extension_loaded('sodium') || !function_exists('sodium_crypto_sign_seed_keypair')) {
             throw new \RuntimeException('The sodium extension is required.');
@@ -40,6 +40,10 @@ final class ReleaseSigner
             }
 
             $archive = self::readRegular($archivePath);
+            $verified = (string) getenv('HMDG_VERIFIED_ZIP_SHA256');
+            if (!hash_equals($verified, hash('sha256', $archive))) {
+                throw new \RuntimeException('The archive differs from the independent review.');
+            }
             if (!str_starts_with($archive, "PK\x03\x04")) {
                 throw new \RuntimeException('The release artifact is not a ZIP archive.');
             }
@@ -48,7 +52,9 @@ final class ReleaseSigner
             if (!sodium_crypto_sign_verify_detached($signature, $archive, $trustedPublicKey)) {
                 throw new \RuntimeException('Release signature self-verification failed.');
             }
-            self::writeSignature($archivePath . '.sig', base64_encode($signature));
+            $encoded = base64_encode($signature);
+            self::writeSignature($archivePath . '.sig', $encoded);
+            return hash('sha256', $encoded . "\n");
         } finally {
             sodium_memzero($seed);
             if ($keypair !== '') {
@@ -112,8 +118,8 @@ if (PHP_SAPI !== 'cli' || count($argv) !== 3) {
 }
 
 try {
-    ReleaseSigner::sign($argv[1], $argv[2]);
-    fwrite(STDOUT, "Release signed and verified against the embedded public key.\n");
+    $digest = ReleaseSigner::sign($argv[1], $argv[2]);
+    fwrite(STDOUT, "signature_sha256=" . $digest . "\n");
 } catch (\Throwable) {
     // No filesystem paths, seed values or private source excerpts enter Actions logs.
     fwrite(STDERR, "Release signing failed; check the sodium extension, signing seed, embedded key and output path.\n");

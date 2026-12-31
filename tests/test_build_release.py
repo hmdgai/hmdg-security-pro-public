@@ -2,6 +2,7 @@
 
 import base64
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
@@ -156,15 +157,23 @@ class SigningTests(ReleaseFixture):
         self.updater.write_text("<?php\nfinal class ExampleUpdater { public const PUBLIC_KEY = '" + public + "'; }\n")
         release.build_release(self.root, self.output)
 
-    def sign(self, seed):
-        env = dict(os.environ, HMDG_RELEASE_SIGNING_KEY=seed)
+    def sign(self, seed, digest=None):
+        if digest is None:
+            digest = hashlib.sha256(self.output.read_bytes()).hexdigest()
+        env = dict(os.environ, HMDG_RELEASE_SIGNING_KEY=seed, HMDG_VERIFIED_ZIP_SHA256=digest)
         return subprocess.run([*self.command, str(ROOT / "scripts" / "sign-release.php"), str(self.output), str(self.updater)], env=env, capture_output=True)
+
+    def test_wrong_or_empty_approval_never_writes_signature(self):
+        for digest in ("", "0" * 64):
+            self.assertNotEqual(self.sign(self.seed, digest).returncode, 0)
+            self.assertFalse(Path(str(self.output) + ".sig").exists())
 
     def test_signature_matches_zip_and_rejects_tampering(self):
         result = self.sign(self.seed)
         self.assertEqual(result.returncode, 0, result.stderr.decode())
         signature = Path(str(self.output) + ".sig")
         self.assertEqual(len(base64.b64decode(signature.read_text().strip(), validate=True)), 64)
+        self.assertEqual(result.stdout.decode(), "signature_sha256=" + hashlib.sha256(signature.read_bytes()).hexdigest() + "\n")
         env = dict(os.environ, TEST_SEED=self.seed)
         verify = "exit(sodium_crypto_sign_verify_detached(base64_decode(trim(file_get_contents($argv[2]))), file_get_contents($argv[1]), sodium_crypto_sign_publickey(sodium_crypto_sign_seed_keypair(base64_decode(getenv('TEST_SEED'))))) ? 0 : 1);"
         command = [*self.command, "-r", verify, str(self.output), str(signature)]

@@ -6,6 +6,11 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      reviewed_commit:
+        description: Exact reviewed main SHA
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -19,10 +24,13 @@ jobs:
     name: Verify PHP 8.2 and release package
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      record: ${{ steps.review.outputs.record }}
     steps:
       - name: Checkout reviewed source
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - name: Set up minimum supported PHP
         uses: shivammathur/setup-php@d52fc211a0436f8839a587b3b5b8efddab4744ea # v2
@@ -44,11 +52,55 @@ jobs:
           for test in tests/*.php; do php "$test"; done
       - name: Verify versions and runtime archive
         run: python3 scripts/build_release.py --source . --output dist/hmdg-security-pro.zip
+      - name: Record the verified package
+        id: review
+        env:
+          WIDER_SCOPE_RECORD: ${{ vars.HMDG_APPROVED_RELEASE }}
+        run: python3 -I -B scripts/check_release.py verify
+
+  preflight:
+    name: Validate owner rerun
+    needs: verify
+    if: >-
+      needs.verify.result == 'success' && needs.verify.outputs.record != '' &&
+      github.repository == 'hmdgai/hmdg-security-pro-public' && github.repository_id == '1451314694' &&
+      github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' &&
+      github.run_attempt == '2' && github.actor_id == '272871311' &&
+      github.repository_owner_id == github.actor_id && github.actor == 'hmdgai' &&
+      github.triggering_actor == 'hmdgai' && inputs.reviewed_commit == github.sha
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: release-review
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      validated: ${{ steps.gate.outputs.validated }}
+    steps:
+      - name: Checkout reviewed source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Validate both attempts and current main
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVIEWED_COMMIT: ${{ inputs.reviewed_commit }}
+          VERIFIED_RECORD: ${{ needs.verify.outputs.record }}
+          OWNER_RECORD: ${{ vars.HMDG_APPROVED_RELEASE }}
+        run: python3 -I -B scripts/check_release.py preflight
 
   publish:
     name: Publish signed prerelease
-    needs: verify
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: [verify, preflight]
+    if: >-
+      needs.verify.result == 'success' && needs.verify.outputs.record != '' &&
+      needs.preflight.result == 'success' && needs.preflight.outputs.validated != '' &&
+      github.repository == 'hmdgai/hmdg-security-pro-public' && github.ref == 'refs/heads/main' &&
+      github.event_name == 'workflow_dispatch' && github.run_attempt == '2' &&
+      github.actor_id == '272871311' && github.repository_owner_id == github.actor_id &&
+      github.actor == 'hmdgai' && github.triggering_actor == 'hmdgai' && inputs.reviewed_commit == github.sha
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment: release
@@ -58,6 +110,7 @@ jobs:
       - name: Checkout verified source
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - name: Set up signing runtime
         uses: shivammathur/setup-php@d52fc211a0436f8839a587b3b5b8efddab4744ea # v2
@@ -72,48 +125,57 @@ jobs:
           set -euo pipefail
           version=$(python3 scripts/build_release.py --source . --version-only)
           echo "version=$version" >> "$GITHUB_OUTPUT"
-      - name: Check immutable release version
-        id: existing
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_VERSION: ${{ steps.version.outputs.version }}
-          RELEASE_REPOSITORY: ${{ github.repository }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          if gh release view "v$RELEASE_VERSION" --repo "$RELEASE_REPOSITORY" --json assets > "$RUNNER_TEMP/existing-release.json" 2>/dev/null; then
-            python3 -c 'import json,sys; names={a["name"] for a in json.load(open(sys.argv[1]))["assets"]}; sys.exit(0 if {"hmdg-security-pro.zip","hmdg-security-pro.zip.sig"} <= names else 1)' "$RUNNER_TEMP/existing-release.json"
-            echo 'skip=true' >> "$GITHUB_OUTPUT"
-            echo 'This complete version already exists; release assets are immutable.'
-          else
-            echo 'skip=false' >> "$GITHUB_OUTPUT"
-          fi
       - name: Build runtime-only ZIP
-        if: steps.existing.outputs.skip == 'false'
         run: python3 scripts/build_release.py --source . --output dist/hmdg-security-pro.zip
-      - name: Sign and self-verify ZIP
-        if: steps.existing.outputs.skip == 'false'
+      - name: Prepare and validate release notes
         env:
-          HMDG_RELEASE_SIGNING_KEY: ${{ secrets.HMDG_RELEASE_SIGNING_KEY }}
-        run: php scripts/sign-release.php dist/hmdg-security-pro.zip includes/Services/ReleaseUpdater.php
-      - name: Publish prerelease
-        if: steps.existing.outputs.skip == 'false'
-        env:
-          GH_TOKEN: ${{ github.token }}
           RELEASE_VERSION: ${{ steps.version.outputs.version }}
-          RELEASE_REPOSITORY: ${{ github.repository }}
         shell: bash
         run: |
           set -euo pipefail
           python3 - "$RELEASE_VERSION" <<'PY'
           import pathlib, re, sys
           version = re.escape(sys.argv[1])
-          text = pathlib.Path('CHANGELOG.md').read_text(encoding='utf-8')
-          match = re.search(r'^## \[' + version + r'\].*\n(.*?)(?=^## \[|\Z)', text, re.M | re.S)
-          if not match:
-              raise SystemExit('Release notes for this version are missing.')
-          pathlib.Path('dist/release-notes.md').write_text(match.group(1).strip() + '\n', encoding='utf-8')
+          text = pathlib.Path('CHANGELOG.md').read_text(encoding='utf-8-sig')
+          headers = list(re.finditer(r'^##[ \t]+\[' + version + r'\]([^\n]*)$', text, re.M))
+          if len(headers) != 1 or not re.fullmatch(r'[ \t]+-[ \t]+[0-9]{4}-[0-9]{2}-[0-9]{2}[ \t]*', headers[0][1]):
+              raise SystemExit('Expected one dated changelog heading for this version.')
+          notes = re.split(r'^##(?:[ \t]+|$)', text[headers[0].end():], maxsplit=1, flags=re.M)[0].strip()
+          visible = re.sub(r'<!--.*?(?:-->|\Z)', '', notes, flags=re.S)
+          if not any(line.strip() and not line.lstrip().startswith('#') for line in visible.splitlines()):
+              raise SystemExit('Release notes for this version are empty.')
+          pathlib.Path('dist/release-notes.md').write_text(notes + '\n', encoding='utf-8')
           PY
+      - name: Check owner record against this run and verified package
+        id: pin
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+          VERIFIED_RECORD: ${{ needs.verify.outputs.record }}
+          REVIEWED_COMMIT: ${{ inputs.reviewed_commit }}
+          VALIDATED_RECORD_DIGEST: ${{ needs.preflight.outputs.validated }}
+          APPROVED_RECORD: ${{ vars.HMDG_APPROVED_RELEASE }}
+        run: python3 -I -B scripts/check_release.py authorize
+      - name: Sign and self-verify ZIP
+        id: sign
+        env:
+          HMDG_VERIFIED_ZIP_SHA256: ${{ steps.pin.outputs.zip_sha256 }}
+          HMDG_RELEASE_SIGNING_KEY: ${{ secrets.HMDG_RELEASE_SIGNING_KEY }}
+        run: php scripts/sign-release.php dist/hmdg-security-pro.zip includes/Services/ReleaseUpdater.php >> "$GITHUB_OUTPUT"
+      - name: Publish prerelease
+        env:
+          VERIFIED_RECORD: ${{ needs.verify.outputs.record }}
+          REVIEWED_COMMIT: ${{ inputs.reviewed_commit }}
+          VALIDATED_RECORD_DIGEST: ${{ needs.preflight.outputs.validated }}
+          APPROVED_RECORD: ${{ vars.HMDG_APPROVED_RELEASE }}
+          SIGNED_DIGEST: ${{ steps.sign.outputs.signature_sha256 }}
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+          RELEASE_REPOSITORY: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -I -B scripts/check_release.py publish
           gh release create "v$RELEASE_VERSION" dist/hmdg-security-pro.zip dist/hmdg-security-pro.zip.sig \
             --repo "$RELEASE_REPOSITORY" --target "$GITHUB_SHA" --title "v$RELEASE_VERSION" \
             --notes-file dist/release-notes.md --prerelease

@@ -67,6 +67,397 @@ final class AlertService
     ) {}
 
     /**
+     * Narrow evidence channel for the opt-in guard. The generic SecurityEvent
+     * policy, builder findings and heuristic scanners remain email-silent.
+     * Never accept a recipient, subject, path or message from an event.
+     */
+    public function sendUploadMatch(\HMDG\Security\Modules\UploadGuard $guard): string
+    {
+        $evidence = $guard->takeMailEvidence();
+        if ($evidence === null) {
+            return 'mail_denied';
+        }
+        [$digest, $surface, $refused] = $evidence;
+        $lane = $this->uploadLane($digest, $surface, $refused);
+        return $lane === null ? 'mail_denied' : $this->deliverUpload($lane, [$digest, $surface]);
+    }
+
+    public const UPLOAD_RETRY_HOOK = 'hmdg_guard_mail_retry';
+    private const RETRY_AFTER = [60, 300, 900, 1800];
+    private const MAX_PENDING = 8;
+
+    /** Retry only stored evidence, never arguments from a scheduled event. */
+    public function retryUploadMatch(string $lane): string
+    {
+        if ((!wp_doing_cron() && !(defined('WP_CLI') && WP_CLI))
+            || !in_array($lane, ['attempt', 'blocked', 'detected'], true)) {
+            return 'mail_denied';
+        }
+        return $this->deliverUpload($lane, null);
+    }
+
+    private function uploadLane(string $digest, string $surface, bool $refused): ?string
+    {
+        $policy = defined('HMDG_SECURITY_UPLOAD_GUARD') ? HMDG_SECURITY_UPLOAD_GUARD : null;
+        if (!is_array($policy) || ($policy['alerts'] ?? null) !== true
+            || !in_array($policy['mode'] ?? 'report', ['enforce', 'report'], true)
+            || !is_array($policy['deny'] ?? null) || count($policy['deny']) > 512
+            || !preg_match('/\A[a-f0-9]{64}\z/', $digest) || !in_array($digest, $policy['deny'], true)) {
+            return null;
+        }
+        $attempt = in_array($surface, ['install', 'http_upload', 'sideload_request', 'upload_bits'], true);
+        if (!$attempt && !preg_match('/\A(?:upload|sideload|mu|front_controller|login_controller|watch_[0-7])\z/', $surface)) {
+            return null;
+        }
+        if ($refused !== ($attempt && ($policy['mode'] ?? 'report') === 'enforce')) {
+            return null;
+        }
+        return $refused ? 'blocked' : ($attempt ? 'attempt' : 'detected');
+    }
+
+    /** A short lease serialises queue changes and recursive wp_mail hooks. No sent marker here. */
+    private function mailLease(string $key, int $now): ?\Closure
+    {
+        $token = (string) ($now + 120);
+        if (wp_using_ext_object_cache()) {
+            if (!$this->cacheService->add($key, $token, 120)) {
+                return null;
+            }
+            return function () use ($key, $token): void {
+                if ($this->cacheService->get($key) === $token) {
+                    $this->cacheService->delete($key);
+                }
+            };
+        }
+
+        // A non-persistent object cache cannot arbitrate between PHP workers.
+        // Use one non-autoloaded row per lane, conditional takeover and owner-only release.
+        global $wpdb;
+        $created = $wpdb->query($wpdb->prepare(
+            "INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, 'no')",
+            $key, $token
+        ));
+        if ($created !== 1 && ($created !== 0 || $wpdb->query($wpdb->prepare(
+            "UPDATE {$wpdb->options} SET option_value = %s WHERE option_name = %s AND CAST(option_value AS UNSIGNED) <= %d",
+            $token, $key, $now
+        )) !== 1)) {
+            return null;
+        }
+        $release = static function () use ($wpdb, $key, $token): void {
+            $wpdb->query($wpdb->prepare(
+                "UPDATE {$wpdb->options} SET option_value = '0' WHERE option_name = %s AND option_value = %s",
+                $key, $token
+            ));
+        };
+        if (!set_transient($key . '_health', $token, 120) && get_transient($key . '_health') !== $token) {
+            $release();
+            return null;
+        }
+        return $release;
+    }
+
+    /** One argument-free wake-up for all lanes. A daily callback also revisits pending work. */
+    private function wakeUploadMail(int $due): bool
+    {
+        $due = max(time() + 1, $due);
+        $next = wp_next_scheduled(self::UPLOAD_RETRY_HOOK);
+        // WordPress can coalesce identical single events within ten minutes.
+        return ($next !== false && $next <= $due)
+            || wp_schedule_single_event($due, self::UPLOAD_RETRY_HOOK) === true
+            || wp_next_scheduled(self::UPLOAD_RETRY_HOOK) !== false;
+    }
+
+    private function wakePending(array $state): bool
+    {
+        if (!$state['pending']) {
+            return true;
+        }
+        $burst = count($state['recent']) >= 2 ? min($state['recent']) + 60 : 0;
+        return $this->wakeUploadMail(max($burst, $state['next'], min(array_column($state['pending'], 'due'))));
+    }
+
+    /** Contention must not overwrite another worker's queue or lose a distinct observation. */
+    private function deferContended(string $key, string $scope, ?array $observed, int $now): string
+    {
+        $scheduled = $this->wakeUploadMail($now + 60);
+        if ($observed === null) {
+            return $scheduled ? 'mail_deferred' : 'mail_schedule_failed';
+        }
+        global $wpdb;
+        [$digest, $surface] = $observed;
+        $record = json_encode([$scope, $digest, $surface, $now], JSON_THROW_ON_ERROR);
+        for ($i = 0; $i < self::MAX_PENDING; ++$i) {
+            $slot = $key . '_inbox_' . $i;
+            // add_option can update on duplicate. Reserve only a vacant slot.
+            $inserted = $wpdb->query($wpdb->prepare(
+                "INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, 'no')",
+                $slot, $record
+            ));
+            if ($inserted === false) {
+                return 'mail_unavailable';
+            }
+            if ($inserted === 1) {
+                $this->refreshMailOption($slot);
+            }
+            if ($inserted === 1 || get_option($slot) === $record) {
+                return $scheduled ? 'mail_deferred' : 'mail_schedule_failed';
+            }
+        }
+        return 'mail_queue_full';
+    }
+
+    /** Only the retry worker consumes contention slots, under the same lane lease. */
+    private function collectContended(string $key, array &$state, string $lane, int $now): bool
+    {
+        $consumed = [];
+        for ($i = 0; $i < self::MAX_PENDING; ++$i) {
+            $slot = $key . '_inbox_' . $i;
+            $raw = get_option($slot);
+            if (!is_string($raw)) {
+                continue;
+            }
+            $packet = json_decode($raw, true, 3);
+            if (($packet[0] ?? null) === $state['scope'] && is_string($packet[1] ?? null)
+                && is_string($packet[2] ?? null) && is_int($packet[3] ?? null)
+                && $packet[3] <= $now && $packet[3] > $now - DAY_IN_SECONDS
+                && (($state['uncertain'][$packet[1]] ?? 0) < $packet[3])
+                && $this->uploadLane($packet[1], $packet[2], $lane === 'blocked') === $lane
+                && !isset($state['sent'][$packet[1]]) && !isset($state['pending'][$packet[1]])) {
+                if (count($state['pending']) >= self::MAX_PENDING) {
+                    $this->wakeUploadMail($now + 600);
+                    break;
+                }
+                $state['pending'][$packet[1]] = [
+                    'surface' => $packet[2], 'at' => $packet[3], 'due' => $now, 'tries' => 0,
+                ];
+            }
+            $consumed[] = $slot;
+        }
+        if ($consumed && !$this->saveUploadMail($key, $state)) {
+            return false;
+        }
+        foreach ($consumed as $slot) {
+            delete_option($slot);
+        }
+        return true;
+    }
+
+    private function saveUploadMail(string $key, array $state): bool
+    {
+        return update_option($key, $state, false) || get_option($key, null) === $state;
+    }
+
+    /** Mirror the options API's negative-cache invalidation after an insert-only claim. */
+    private function refreshMailOption(string $key): void
+    {
+        wp_cache_delete($key, 'options');
+        $missing = wp_cache_get('notoptions', 'options', true);
+        if (is_array($missing) && isset($missing[$key])) {
+            unset($missing[$key]);
+            wp_cache_set('notoptions', $missing, 'options');
+        }
+    }
+
+    /** At most eight outstanding digests per lane. Persist backoff before calling any transport. */
+    private function deliverUpload(string $lane, ?array $observed): string
+    {
+        $blog = get_current_blog_id();
+        $key = 'hmdg_guard_mail_v2_' . $blog . '_' . $lane;
+        $home = get_option('home');
+        $host = is_string($home) ? parse_url($home, PHP_URL_HOST) : false;
+        if (!is_string($host) || !filter_var($host, FILTER_VALIDATE_DOMAIN, FILTER_FLAG_HOSTNAME)
+            || !str_contains($host, '.') || !filter_var($this->config->alertEmail, FILTER_VALIDATE_EMAIL)) {
+            return 'mail_denied';
+        }
+        $now = time();
+        $scope = hash('sha256', $host . "\0" . $this->config->alertEmail);
+        $release = $this->mailLease($key . '_lease', $now);
+        if ($release === null) {
+            $deferred = $this->deferContended($key, $scope, $observed, $now);
+            // An unsuccessful add without a visible owner can mean cache failure.
+            if (wp_using_ext_object_cache() && $this->cacheService->get($key . '_lease') === false) {
+                return 'mail_unavailable';
+            }
+            return $deferred;
+        }
+        try {
+            // Never read a queue before acquiring its lease. Discard in-request stale copies.
+            if (!wp_using_ext_object_cache()) {
+                $this->refreshMailOption($key);
+            }
+            $state = get_option($key, []);
+            if (!is_array($state) || ($state['scope'] ?? '') !== $scope || !is_array($state['pending'] ?? null)
+                || !is_array($state['sent'] ?? null) || !is_array($state['recent'] ?? null)
+                || !is_int($state['next'] ?? null) || count($state['pending']) > self::MAX_PENDING) {
+                $state = ['scope' => $scope, 'pending' => [], 'sent' => [], 'recent' => [], 'next' => 0];
+            }
+            $state['uncertain'] = array_filter((array) ($state['uncertain'] ?? []),
+                static fn($when) => is_int($when) && $when > $now - DAY_IN_SECONDS && $when <= $now);
+            if (is_string($state['flight'] ?? null)) {
+                // The transport may already have submitted this item. Never replay
+                // overlapping observations. A later fresh match is still eligible.
+                $started = $state['flight_at'] ?? null;
+                $state['uncertain'][$state['flight']] = is_int($started)
+                    ? min($now, $started + 120) : $now;
+                unset($state['flight'], $state['flight_at']);
+                if (!$this->saveUploadMail($key, $state)) {
+                    return 'mail_unavailable';
+                }
+                $this->wakeUploadMail($now + 60);
+                if ($observed !== null) {
+                    $this->deferContended($key, $scope, $observed, $now);
+                }
+                return 'mail_uncertain';
+            }
+            $refused = $lane === 'blocked';
+            if ($state['next'] > $now + 600) {
+                $state['next'] = 0;
+            }
+            foreach ($state['pending'] as $hash => $item) {
+                if (!is_string($hash) || !is_string($item['surface'] ?? null)
+                    || $this->uploadLane($hash, $item['surface'], $refused) !== $lane
+                    || !is_int($item['at'] ?? null) || $item['at'] > $now || $item['at'] <= $now - DAY_IN_SECONDS
+                    || !is_int($item['due'] ?? null) || $item['due'] > $now + 1800 || !is_int($item['tries'] ?? null)
+                    || $item['tries'] < 0 || $item['tries'] > count(self::RETRY_AFTER)) {
+                    unset($state['pending'][$hash]);
+                }
+            }
+            $state['sent'] = array_filter($state['sent'],
+                static fn($until) => is_int($until) && $until > $now && $until <= $now + HOUR_IN_SECONDS);
+            $state['recent'] = array_values(array_filter($state['recent'],
+                static fn($when) => is_int($when) && $when > $now - 60 && $when <= $now));
+            if ($observed !== null) {
+                [$digest, $surface] = $observed;
+                if (isset($state['sent'][$digest])) {
+                    return 'mail_limited';
+                }
+                if (!isset($state['pending'][$digest])) {
+                    if (count($state['pending']) >= self::MAX_PENDING) {
+                        return 'mail_queue_full';
+                    }
+                    $state['pending'][$digest] = ['surface' => $surface, 'at' => $now, 'due' => $now, 'tries' => 0];
+                }
+            } else {
+                if (!$this->collectContended($key, $state, $lane, $now)) {
+                    return 'mail_unavailable';
+                }
+                $digest = null;
+                foreach ($state['pending'] as $hash => $candidate) {
+                    if ($candidate['due'] <= $now) {
+                        $digest = $hash;
+                        break;
+                    }
+                }
+            }
+            // A failed attempt only backs off that digest. Limit transport bursts
+            // to two attempts per minute, and accepted mail to six per lane/hour.
+            if ($digest === null || $state['pending'][$digest]['due'] > $now
+                || count($state['recent']) >= 2 || $state['next'] > $now) {
+                if (!$this->saveUploadMail($key, $state)) {
+                    return 'mail_unavailable';
+                }
+                if (!$state['pending']) {
+                    return 'mail_idle';
+                }
+                return $this->wakePending($state) ? 'mail_deferred' : 'mail_schedule_failed';
+            }
+
+            $item = $state['pending'][$digest];
+            $state['recent'][] = $now;
+            // Persist an in-flight reservation before handing off to external
+            // filters. A crash or failed final write is an ambiguous outcome.
+            $claim = $state;
+            unset($claim['pending'][$digest]);
+            $claim['flight'] = $digest;
+            $claim['flight_at'] = $now;
+            $claim['next'] = $now + 600;
+            if (!$this->saveUploadMail($key, $claim)) {
+                return 'mail_unavailable';
+            }
+            // Reserve recovery before calling filters. A ten-minute success
+            // cooldown here would coalesce the earlier failure retry in WP-Cron.
+            $recovery = $now + (self::RETRY_AFTER[$item['tries']] ?? 60);
+            if ($claim['pending']) {
+                $recovery = min($recovery, $now + 60);
+            }
+            $this->wakeUploadMail($recovery);
+            try {
+                $accepted = $this->submitUpload($host, $lane, $digest, $item['surface'], $item['at']);
+            } catch (\Throwable) {
+                $accepted = false;
+            }
+            $finished = time();
+            if ($accepted) {
+                unset($state['pending'][$digest]);
+                $state['sent'][$digest] = $finished + HOUR_IN_SECONDS;
+                $state['next'] = $finished + 600;
+            } elseif ($item['tries'] >= count(self::RETRY_AFTER)) {
+                unset($state['pending'][$digest]);
+            } else {
+                $state['pending'][$digest]['due'] = $finished + self::RETRY_AFTER[$item['tries']];
+                ++$state['pending'][$digest]['tries'];
+            }
+            if (get_current_blog_id() !== $blog) {
+                return 'mail_uncertain';
+            }
+            if ($finished >= $now + 120) {
+                $this->wakeUploadMail($finished + 60);
+                return 'mail_uncertain';
+            }
+            if (!$this->saveUploadMail($key, $state)) {
+                $this->wakeUploadMail($finished + 60);
+                return 'mail_uncertain';
+            }
+            if (!$this->wakePending($state)) {
+                return 'mail_schedule_failed';
+            }
+            return $accepted ? 'mail_accepted' : 'mail_failed';
+        } finally {
+            $release();
+        }
+    }
+
+    private function submitUpload(string $host, string $lane, string $digest, string $surface, int $observed): bool
+    {
+        $refused = $lane === 'blocked';
+        $attempt = $lane !== 'detected';
+        $action = $refused ? 'Blocked' : ($attempt ? 'Detected attempt (report only)' : 'Detected on disk');
+        $kind = match ($surface) {
+            'install' => 'Local plugin installation',
+            'http_upload', 'sideload_request', 'upload_bits' => 'Upload request',
+            'mu' => 'Must-use plugin inventory',
+            'front_controller', 'login_controller' => 'Public or login entry file',
+            'upload', 'sideload' => 'Completed upload',
+            default => 'Watched upload directory',
+        };
+        $body = implode("\n", [
+            $host . ' | ' . gmdate('Y-m-d H:i:s', $observed) . ' UTC',
+            $action . ' | ' . $kind,
+            'Exact denylist match. SHA-256 prefix ' . substr($digest, 0, 16),
+            'Review the protected site log and hosting activity. No existing file was removed.',
+        ]);
+        $to = $this->config->alertEmail;
+        $subject = 'HMDG Security malware alert | ' . $host . ($refused ? ' | Blocked' : ' | Detected');
+        $accepted = false;
+        // Another listener can throw after WordPress reports successful submission.
+        // Observe only this envelope and remove the listener even on exceptions.
+        $observe = static function ($mail) use (&$accepted, $to, $subject, $body): void {
+            if (is_array($mail) && (array) ($mail['to'] ?? []) === [$to]
+                && ($mail['subject'] ?? null) === $subject && ($mail['message'] ?? null) === $body) {
+                $accepted = true;
+            }
+        };
+        add_action('wp_mail_succeeded', $observe, PHP_INT_MIN, 1);
+        try {
+            return wp_mail($to, $subject, $body, ['Content-Type: text/plain; charset=UTF-8']) === true || $accepted;
+        } catch (\Throwable) {
+            return $accepted;
+        } finally {
+            remove_action('wp_mail_succeeded', $observe, PHP_INT_MIN);
+        }
+    }
+
+    /**
      * Dispatch an email alert for a security event.
      *
      * SecurityEvent policy is authoritative and is checked before severity,

@@ -168,6 +168,13 @@ final class Plugin
         // needs the same account-data policy as an ordinary HTTP request.
         (new UserEnumerationProtection())->register();
 
+        // No guard hooks or policy reads unless an operator opts in before plugin boot.
+        if (defined('HMDG_SECURITY_UPLOAD_GUARD') && HMDG_SECURITY_UPLOAD_GUARD !== false) {
+            (new Modules\UploadGuard(
+                $this->logService, $this->cronService, HMDG_SECURITY_UPLOAD_GUARD, $this->alertService,
+            ))->register();
+        }
+
         // Register before CLI/cron early returns. Anonymous visitors never
         // instantiate the updater, read its cache, or call the release API.
         if ($this->shouldBindCronCallbacks()) {
