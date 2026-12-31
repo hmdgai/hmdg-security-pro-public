@@ -6,7 +6,7 @@ declare(strict_types=1);
  * Plugin Name: HMDG Security Pro
  * Plugin URI:  https://hmdg.co.uk
  * Description: WordPress hardening, background integrity checks and a security review dashboard for managed sites. Designed to coexist with HMDG Helpers.
- * Version:     1.11.7
+ * Version:     1.11.8
  * Update URI:  https://github.com/hmdgai/hmdg-security-pro-public
  * Author:      HMDG
  * Author URI:  https://hmdg.co.uk
@@ -27,7 +27,7 @@ declare(strict_types=1);
 
 defined('ABSPATH') || exit;
 
-define('HMDG_SECURITY_VERSION', '1.11.7');
+define('HMDG_SECURITY_VERSION', '1.11.8');
 define('HMDG_SECURITY_PATH', plugin_dir_path(__FILE__));
 define('HMDG_SECURITY_URL', plugin_dir_url(__FILE__));
 
@@ -79,6 +79,8 @@ spl_autoload_register(static function (string $class): void {
             'HMDG\\Security\\Modules\\MalwareScanner' => $base . 'Modules/MalwareScanner.php',
             // SpamProtection removed in 1.3.0 - see CHANGELOG.
             'HMDG\\Security\\Modules\\UpdateMonitor' => $base . 'Modules/UpdateMonitor.php',
+            'HMDG\\Security\\Modules\\UploadGuard' => $base . 'Modules/UploadGuard.php',
+            'HMDG\\Security\\Modules\\LoginPageWatch' => $base . 'Modules/LoginPageWatch.php',
             'HMDG\\Security\\Modules\\UserMonitor' => $base . 'Modules/UserMonitor.php',
             'HMDG\\Security\\Modules\\UserEnumerationProtection' => $base . 'Modules/UserEnumerationProtection.php',
             // v1.4.0 detection engine.

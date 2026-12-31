@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.11.8] - 2026-12-30
+
+### Added
+
+- Add an optional upload guard for local plugin packages and supported WordPress uploads. It reports activity by default. Explicit enforcement rejects exact matches to operator-confirmed SHA-256 entries.
+- Add bounded checks of selected upload folders, must-use plugins and approved login entry files. Administrators can review login-page indicators and missed or incomplete scans without moving files or changing login access.
+- Allow separate, rate-limited notifications for verified digest matches. Mail failures are visible to administrators. Heuristic findings remain email-silent.
+
+### Fixed
+
+- Retry failed guard alerts with increasing delays. An hour of duplicate suppression starts only when WordPress accepts a message for that match. An uncertain handoff prompts administrator review.
+- Show failed, interrupted, partial or overdue guard scans separately from the last successful inventory time.
+
 ## [1.11.7] - 2026-12-28
 
 ### Fixed
